@@ -8,13 +8,16 @@ using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 internal static partial class SnipasteOcr
 {
+    private const string AppName = "Snipaste 截图识字";
     private const int TranslationByteLimit = 500;
+    private const int OcrTimeout = 30000;
     private static Icon appIcon;
 
     [DllImport("user32.dll")]
@@ -41,6 +44,12 @@ internal static partial class SnipasteOcr
                 EditSettings(null, LoadSettings());
                 return;
             }
+            if (args.Length == 0 && !ClipboardHotkey.IsRunning)
+            {
+                // 直接双击程序时也留在托盘；剪贴板里没有图片就只启动托盘。
+                Process.Start(Application.ExecutablePath, "--hotkey").Dispose();
+                if (!Clipboard.ContainsImage()) return;
+            }
             byte[] png;
             using (Image image = args.Length == 1 ? Image.FromFile(args[0]) : Clipboard.GetImage())
             using (var buffer = new MemoryStream())
@@ -54,21 +63,59 @@ internal static partial class SnipasteOcr
         }
         catch (Exception error)
         {
-            MessageBox.Show(error.Message, "Snipaste 截图识字", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            ShowMessage(error.Message);
         }
+    }
+
+    private static void ShowMessage(string text)
+    {
+        using (var owner = new Form { TopMost = true })
+            MessageBox.Show(owner, text, AppName, MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private static void RunHotkey()
     {
-        using (var hotkey = new ClipboardHotkey(LoadSettings().Hotkey))
-        using (var menu = new ContextMenuStrip())
-        using (var tray = new NotifyIcon { Icon = appIcon,
-            Text = "Snipaste 截图识字", ContextMenuStrip = menu, Visible = true })
+        if (ClipboardHotkey.IsRunning)
         {
-            menu.Items.Add("设置", null, (sender, args) => Process.Start(Application.ExecutablePath, "--settings").Dispose());
-            menu.Items.Add("退出识字热键", null, (sender, args) => Application.ExitThread());
+            ShowMessage("截图识字已经在托盘运行，不用重复启动。");
+            return;
+        }
+        var preferences = LoadSettings();
+        string warning = settingsWarning;
+        ClipboardHotkey hotkey = null;
+        while (hotkey == null)
+        {
+            try { hotkey = new ClipboardHotkey(preferences.Hotkey); }
+            catch (InvalidOperationException error)
+            {
+                ShowMessage(error.Message + "\r\n接下来会打开设置，请换一个快捷键。");
+                var updated = EditSettings(null, preferences, 2);
+                if (ReferenceEquals(updated, preferences)) return;
+                preferences = updated;
+            }
+        }
+        using (hotkey)
+        using (var menu = new ContextMenuStrip())
+        using (var tray = new NotifyIcon { Icon = appIcon, ContextMenuStrip = menu, Visible = true })
+        {
+            Action showKeys = () => tray.Text = AppName + "（" + KeyName(hotkey.Current) + "）";
+            Action openSettings = () => Process.Start(Application.ExecutablePath, "--settings").Dispose();
+            hotkey.Changed += showKeys;
+            showKeys();
+            menu.Items.Add("识别剪贴板图片", null, (sender, args) => Process.Start(Application.ExecutablePath).Dispose());
+            menu.Items.Add("设置", null, (sender, args) => openSettings());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出", null, (sender, args) => Application.ExitThread());
+            tray.DoubleClick += (sender, args) => openSettings();
+            tray.ShowBalloonTip(3000, AppName, warning ?? "已在托盘运行。复制截图后按 " + KeyName(hotkey.Current) + " 识字。",
+                warning == null ? ToolTipIcon.None : ToolTipIcon.Warning);
             Application.Run();
         }
+    }
+
+    private static string KeyName(int keys)
+    {
+        return new KeysConverter().ConvertToInvariantString((Keys)keys);
     }
 
     private sealed class ClipboardHotkey : NativeWindow, IDisposable
@@ -80,7 +127,8 @@ internal static partial class SnipasteOcr
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
         [DllImport("user32.dll")]
-        private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr value, IntPtr unused);
+        private static extern IntPtr SendMessageTimeout(IntPtr window, int message, IntPtr value, IntPtr unused,
+            uint flags, uint timeout, out IntPtr result);
 
         private const int HotkeyMessage = 0x0312;
         private const int ChangeMessage = 0x8001;
@@ -88,6 +136,15 @@ internal static partial class SnipasteOcr
         private static string WindowTitle { get { return Application.ExecutablePath + " Hotkey"; } }
         private int registeredId;
         private int registeredKeys;
+
+        public event Action Changed;
+        public int Current { get { return registeredKeys; } }
+        public static bool IsRunning { get { return FindRunning() != IntPtr.Zero; } }
+
+        private static IntPtr FindRunning()
+        {
+            return FindWindowEx(MessageWindows, IntPtr.Zero, null, WindowTitle);
+        }
 
         public ClipboardHotkey(int keys)
         {
@@ -100,13 +157,22 @@ internal static partial class SnipasteOcr
 
         private static string Conflict(int keys)
         {
-            return new KeysConverter().ConvertToInvariantString((Keys)keys) + " 无法注册，请选择其他快捷键。";
+            return KeyName(keys) + " 已被其他程序占用，请选择其他快捷键。";
         }
 
         public static void Apply(int keys)
         {
-            IntPtr window = FindWindowEx(MessageWindows, IntPtr.Zero, null, WindowTitle);
-            if (window != IntPtr.Zero && SendMessage(window, ChangeMessage, new IntPtr(keys), IntPtr.Zero) == IntPtr.Zero)
+            IntPtr window = FindRunning();
+            if (window == IntPtr.Zero)
+            {
+                // 托盘没有运行，临时注册一次，提前发现冲突。
+                using (new ClipboardHotkey(keys)) { }
+                return;
+            }
+            IntPtr accepted;
+            if (SendMessageTimeout(window, ChangeMessage, new IntPtr(keys), IntPtr.Zero, 2, 3000, out accepted) == IntPtr.Zero)
+                throw new InvalidOperationException("托盘程序没有响应，快捷键未更改。请退出托盘后重新启动。");
+            if (accepted == IntPtr.Zero)
                 throw new InvalidOperationException(Conflict(keys));
         }
 
@@ -122,6 +188,7 @@ internal static partial class SnipasteOcr
             if (registeredId != 0) UnregisterHotKey(Handle, registeredId);
             registeredId = nextId;
             registeredKeys = keys;
+            if (Changed != null) Changed();
             return true;
         }
 
@@ -147,7 +214,7 @@ internal static partial class SnipasteOcr
         }
     }
 
-    private static string Recognize(byte[] png, string language)
+    private static string Recognize(byte[] png, string language, CancellationToken cancel)
     {
         string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
         string command;
@@ -164,141 +231,222 @@ internal static partial class SnipasteOcr
         };
         using (var worker = Process.Start(start))
         {
-            using (Stream input = worker.StandardInput.BaseStream)
-                input.Write(png, 0, png.Length);
-            string output = worker.StandardOutput.ReadToEnd().TrimEnd();
+            var output = worker.StandardOutput.ReadToEndAsync();
+            var input = Task.Run(() =>
+            {
+                try
+                {
+                    using (Stream stream = worker.StandardInput.BaseStream)
+                        stream.Write(png, 0, png.Length);
+                }
+                catch (IOException) { } // 子进程提前退出时，以退出码和输出为准。
+            });
+            bool finished;
+            using (cancel.Register(() => Stop(worker)))
+                finished = worker.WaitForExit(OcrTimeout);
+            if (!finished) Stop(worker);
+            Task.WaitAll(input, output);
             worker.WaitForExit();
+            if (!finished)
+                throw new InvalidOperationException("本机识字超时，请重试或缩小截图范围。");
+            if (worker.ExitCode == 2)
+                throw new InvalidOperationException("Windows 缺少" + (language == "en-US" ? "英语" : language == "auto" ? "中文和英语" : "简体中文")
+                    + "识字组件，请在系统设置的「语言」里安装对应语言的光学字符识别。");
             if (worker.ExitCode != 0)
-                throw new InvalidOperationException("本地识字失败。" + output);
-            return output;
+                throw new InvalidOperationException("本机识字失败。" + output.Result.Trim());
+            return output.Result.TrimEnd();
         }
+    }
+
+    private static void Stop(Process worker)
+    {
+        try { worker.Kill(); }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
     }
 
     private static void ShowText(byte[] png)
     {
         var preferences = LoadSettings();
-        var ocr = preferences.Ocr;
         string[] languages = { "auto", "en-US", "zh-Hans-CN" };
-        var picker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 145 };
+        var picker = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130, Anchor = AnchorStyles.Left, AccessibleName = "识别语言" };
         picker.Items.AddRange(new[] { "自动（中英）", "英语", "简体中文" });
         picker.SelectedIndex = 0;
-        picker.Enabled = !ocr.UseModel;
-        var translate = new Button { Text = "翻译", AutoSize = true };
-        var settings = new Button { Text = "设置", AutoSize = true };
-        var toolbar = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false };
-        toolbar.Controls.Add(new Label { Text = "识别语言", AutoSize = true, Margin = new Padding(0, 7, 4, 0) });
-        toolbar.Controls.Add(picker);
-        toolbar.Controls.Add(translate);
-        toolbar.Controls.Add(settings);
+        var again = ActionButton("重新识别");
+        var settings = ActionButton("设置");
+        var translate = ActionButton("翻译", true);
+        var copySource = ActionButton("复制原文");
+        var copyResult = ActionButton("复制译文");
 
-        var source = new TextBox { Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical, HideSelection = false, AccessibleName = "识别原文" };
-        var result = new TextBox { Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical, ReadOnly = true, AccessibleName = "译文" };
-        var sourceGroup = new GroupBox { Text = "识别原文", Dock = DockStyle.Fill };
-        var resultGroup = new GroupBox { Text = "译文", Dock = DockStyle.Fill, Visible = false };
-        sourceGroup.Controls.Add(source);
-        resultGroup.Controls.Add(result);
-        var status = new Label { AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(1, 5, 1, 2) };
+        var toolbar = Grid(6);
+        toolbar.ColumnStyles[3] = new ColumnStyle(SizeType.Percent, 100);
+        toolbar.Controls.Add(new Label { Text = "识别语言", AutoSize = true, Anchor = AnchorStyles.Left }, 0, 0);
+        toolbar.Controls.Add(picker, 1, 0);
+        toolbar.Controls.Add(again, 2, 0);
+        toolbar.Controls.Add(settings, 4, 0);
+        toolbar.Controls.Add(translate, 5, 0);
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(10) };
+        var textFont = new Font(SystemFonts.MessageBoxFont.FontFamily, 10.5f);
+        var source = new TextBox { Font = textFont, HideSelection = false, AccessibleName = "识别原文" };
+        var result = new TextBox { Font = textFont, ReadOnly = true, AccessibleName = "译文" };
+        var sourceTitle = new Label { Text = "识别原文" };
+        var resultTitle = new Label { Text = "译文" };
+        var sourceSection = Section(sourceTitle, copySource, source);
+        var resultSection = Section(resultTitle, copyResult, result);
+        resultSection.Visible = false;
+        var status = new Label { AutoSize = true, Anchor = AnchorStyles.Left | AnchorStyles.Right, Margin = new Padding(3, 6, 3, 0) };
+
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(12, 10, 12, 10) };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.Controls.Add(toolbar, 0, 0);
-        layout.Controls.Add(sourceGroup, 0, 1);
-        layout.Controls.Add(resultGroup, 0, 2);
+        layout.Controls.Add(sourceSection, 0, 1);
+        layout.Controls.Add(resultSection, 0, 2);
         layout.Controls.Add(status, 0, 3);
 
-        using (var form = new Form { Text = "Snipaste 截图识字", Icon = appIcon, Size = new Size(620, 410),
-            MinimumSize = new Size(420, 270), StartPosition = FormStartPosition.CenterScreen, TopMost = true,
-            KeyPreview = true, Font = SystemFonts.MessageBoxFont, AutoScaleMode = AutoScaleMode.Dpi,
-            AutoScaleDimensions = new SizeF(96, 96) })
+        using (textFont)
+        using (var form = new Form { Text = AppName, Icon = appIcon, Size = new Size(660, 440), MinimumSize = new Size(500, 340),
+            StartPosition = FormStartPosition.CenterScreen, TopMost = true, KeyPreview = true, Font = SystemFonts.MessageBoxFont })
+        using (var closed = new CancellationTokenSource())
         using (var client = new HttpClient { Timeout = TimeSpan.FromSeconds(45) })
         {
-            form.Controls.Add(layout);
-            form.KeyDown += (sender, args) =>
+            ScaleForDpi(form, layout);
+            form.ActiveControl = source;
+            Action<string, bool> show = (text, failed) =>
             {
-                if (args.KeyCode == Keys.Escape)
-                    form.Close();
+                status.Text = text;
+                status.ForeColor = failed ? Color.Firebrick : SystemColors.GrayText;
             };
+            Action<bool> setBusy = busy =>
+            {
+                picker.Enabled = !busy && !preferences.Ocr.UseModel;
+                again.Enabled = settings.Enabled = translate.Enabled = !busy;
+                source.ReadOnly = busy;
+            };
+            Action<bool> showResult = visible =>
+            {
+                layout.RowStyles[2].SizeType = visible ? SizeType.Percent : SizeType.Absolute;
+                layout.RowStyles[2].Height = visible ? 100 : 0;
+                resultSection.Visible = visible;
+                resultTitle.Text = "译文";
+            };
+            int language = 0;
             Func<Task> recognize = async () =>
             {
-                layout.RowStyles[2].SizeType = SizeType.Absolute;
-                layout.RowStyles[2].Height = 0;
-                resultGroup.Visible = false;
-                picker.Enabled = translate.Enabled = settings.Enabled = false;
-                status.Text = ocr.UseModel ? "正在使用视觉模型识字…" : "正在本机识字…";
-                string language = languages[picker.SelectedIndex];
+                if (source.Modified && MessageBox.Show(form, "重新识别会覆盖你修改过的原文，要继续吗？", AppName,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                {
+                    picker.SelectedIndex = language;
+                    return;
+                }
+                language = picker.SelectedIndex;
                 try
                 {
-                    string text = ocr.UseModel ? await RecognizeWithModel(client, ocr, png)
-                        : await Task.Run(() => Recognize(png, language));
+                    preferences = LoadSettings();
+                    string warning = settingsWarning;
+                    var ocr = preferences.Ocr;
+                    setBusy(true);
+                    show(ocr.UseModel ? "正在使用视觉模型识字…" : "正在本机识字…", false);
+                    string tag = languages[language];
+                    var reply = ocr.UseModel ? await Task.Run(() => RecognizeWithModel(client, ocr, png))
+                        : new Reply { Text = await Task.Run(() => Recognize(png, tag, closed.Token)) };
                     if (form.IsDisposed) return;
-                    source.Text = text;
-                    status.Text = text.Length == 0 ? "没有识别到文字。" : "点击「翻译」后才会发送文字。";
+                    source.Text = WindowsLines(reply.Text);
+                    showResult(false);
+                    if (warning != null) show(warning, true);
+                    else if (reply.Truncated) show("内容太长，视觉模型只返回了一部分文字。", true);
+                    else if (reply.Text.Length == 0) show("没有识别到文字。", false);
+                    else show((ocr.UseModel ? "已由视觉模型识别，截图已发送。" : "已在本机识别。") + "点「翻译」会把文字发送到"
+                        + (preferences.Translation.UseModel ? "翻译模型。" : " MyMemory。"), false);
                 }
                 catch (Exception error)
                 {
-                    if (form.IsDisposed) return;
-                    source.Clear();
-                    status.Text = error is InvalidOperationException ? error.Message : "识字失败，请检查识字设置。";
+                    if (!form.IsDisposed) show(Describe(error, "识字"), true);
                 }
                 finally
                 {
-                    if (!form.IsDisposed)
-                    {
-                        picker.Enabled = !ocr.UseModel;
-                        translate.Enabled = settings.Enabled = true;
-                    }
+                    if (!form.IsDisposed) setBusy(false);
                 }
             };
-            picker.SelectedIndexChanged += async (sender, args) => await recognize();
+            form.FormClosed += (sender, args) => closed.Cancel();
+            form.KeyDown += (sender, args) =>
+            {
+                if (args.KeyCode == Keys.Escape && !picker.DroppedDown)
+                    form.Close();
+                var box = source.Focused ? source : result.Focused ? result : null;
+                if (args.KeyData != (Keys.Control | Keys.A) || box == null) return;
+                box.SelectAll();
+                args.SuppressKeyPress = true;
+            };
+            source.TextChanged += (sender, args) => { if (resultSection.Visible) resultTitle.Text = "译文（原文已改动）"; };
+            picker.SelectedIndexChanged += async (sender, args) => { if (picker.SelectedIndex != language) await recognize(); };
+            again.Click += async (sender, args) => await recognize();
+            Action<TextBox> copy = box =>
+            {
+                if (box.TextLength == 0) return;
+                try
+                {
+                    Clipboard.SetText(box.Text);
+                    show("已复制" + box.AccessibleName + "。", false);
+                }
+                catch (ExternalException) { show("剪贴板正被其他程序占用，请再试一次。", true); }
+            };
+            copySource.Click += (sender, args) => copy(source);
+            copyResult.Click += (sender, args) => copy(result);
             settings.Click += (sender, args) =>
             {
-                var updated = EditSettings(form, preferences);
-                if (ReferenceEquals(updated, preferences)) return;
-                preferences = updated;
-                status.Text = "设置已保存，新的识字接口用于下一次截图。";
+                try
+                {
+                    var current = LoadSettings();
+                    var updated = EditSettings(form, current);
+                    if (ReferenceEquals(updated, current)) return;
+                    preferences = updated;
+                    setBusy(false);
+                    bool changedOcr = updated.Ocr.UseModel != current.Ocr.UseModel || updated.Ocr.Address != current.Ocr.Address
+                        || updated.Ocr.Model != current.Ocr.Model;
+                    show(changedOcr ? "设置已保存。点「重新识别」可用新的识字服务。" : "设置已保存。", false);
+                }
+                catch (Exception error) { show(Describe(error, "读取设置"), true); }
             };
             translate.Click += async (sender, args) =>
             {
                 string text = (source.SelectionLength > 0 ? source.SelectedText : source.Text).Trim();
                 if (text.Length == 0)
                 {
-                    status.Text = "请先识别或输入要翻译的文字。";
+                    show("请先识别或输入要翻译的文字。", true);
                     return;
                 }
-                if (!preferences.Translation.UseModel && Encoding.UTF8.GetByteCount(text) > TranslationByteLimit)
-                {
-                    status.Text = "内容超过免费接口的单次上限。请在原文中选中较短一段再翻译。";
-                    return;
-                }
-                picker.Enabled = translate.Enabled = settings.Enabled = false;
-                source.ReadOnly = true;
-                status.Text = "正在翻译…";
+                showResult(false);
                 try
                 {
-                    string translated = await TranslateAsync(client, preferences, text, languages[picker.SelectedIndex]);
+                    preferences = LoadSettings();
+                    int bytes = Encoding.UTF8.GetByteCount(text);
+                    if (!preferences.Translation.UseModel && bytes > TranslationByteLimit)
+                        throw new InvalidOperationException("免费接口单次最多 " + TranslationByteLimit + " 字节（约 166 个汉字），当前 "
+                            + bytes + " 字节。请选中较短一段再翻译。");
+                    Language from, to;
+                    ResolveLanguages(preferences, text, out from, out to);
+                    setBusy(true);
+                    show("正在翻译为" + to.Label + "…", false);
+                    var service = preferences.Translation;
+                    var reply = service.UseModel ? await TranslateWithModel(client, service, text, from, to)
+                        : new Reply { Text = await TranslateWithMyMemory(client, text, from, to) };
                     if (form.IsDisposed) return;
-                    result.Text = translated;
-                    layout.RowStyles[2].SizeType = SizeType.Percent;
-                    layout.RowStyles[2].Height = 100;
-                    resultGroup.Visible = true;
-                    status.Text = "翻译完成。";
+                    result.Text = WindowsLines(reply.Text);
+                    showResult(true);
+                    if (reply.Truncated) show("内容太长，模型只返回了一部分译文。", true);
+                    else show("已翻译为" + to.Label + "。", false);
                 }
                 catch (Exception error)
                 {
-                    if (!form.IsDisposed)
-                        status.Text = error is InvalidOperationException ? error.Message : "翻译失败，请检查网络和翻译设置。";
+                    if (!form.IsDisposed) show(Describe(error, "翻译"), true);
                 }
                 finally
                 {
-                    if (!form.IsDisposed)
-                    {
-                        picker.Enabled = !ocr.UseModel;
-                        translate.Enabled = settings.Enabled = true;
-                        source.ReadOnly = false;
-                    }
+                    if (!form.IsDisposed) setBusy(false);
                 }
             };
             form.Shown += async (sender, args) => await recognize();
@@ -306,30 +454,128 @@ internal static partial class SnipasteOcr
         }
     }
 
-    private static async Task<string> TranslateAsync(HttpClient client, Preferences preferences, string text, string languageTag)
+    // 控件加完后再启用缩放，窗口和控件才会一起按系统 DPI 放大。
+    private static void ScaleForDpi(Form form, params Control[] children)
     {
-        var service = preferences.Translation;
-        bool chinese = languageTag == "zh-Hans-CN" || (languageTag == "auto"
-            && !Regex.IsMatch(text, @"[\u3040-\u30ff\uac00-\ud7af]")
-            && Regex.Matches(text, @"[\u3400-\u9fff]").Count > Regex.Matches(text, "[A-Za-z]").Count);
-        var source = GetLanguage(preferences.SourceLanguage);
-        var target = GetLanguage(preferences.TargetLanguage);
-        if (source.Code != "auto") chinese = source.Code.StartsWith("zh-", StringComparison.Ordinal);
-        if (target.Code == "auto") target = GetLanguage(chinese ? "en" : "zh-CN");
-        if (service.UseModel)
-            return await TranslateWithModel(client, service, text, source, target);
-        if (source.Code == "auto") source = GetLanguage(chinese ? "zh-CN" : "en");
+        form.SuspendLayout();
+        form.Controls.AddRange(children);
+        form.AutoScaleMode = AutoScaleMode.Dpi;
+        form.AutoScaleDimensions = new SizeF(96, 96);
+        form.ResumeLayout(true);
+    }
+
+    private static TableLayoutPanel Grid(int columns)
+    {
+        var grid = new TableLayoutPanel { ColumnCount = columns, Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0) };
+        for (int i = 0; i < columns; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        return grid;
+    }
+
+    private static Button ActionButton(string text, bool primary = false)
+    {
+        var button = new Button { Text = text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(8, 0, 8, 0), Anchor = AnchorStyles.None };
+        if (SystemInformation.HighContrast) return button;
+        button.FlatStyle = FlatStyle.Flat;
+        var accent = Color.FromArgb(37, 99, 235);
+        Action paint = () =>
+        {
+            bool filled = primary && button.Enabled;
+            button.BackColor = filled ? accent : Color.White;
+            button.ForeColor = filled ? Color.White : SystemColors.ControlText;
+            button.FlatAppearance.BorderColor = filled ? accent : Color.FromArgb(205, 210, 218);
+        };
+        button.EnabledChanged += (sender, args) => paint();
+        paint();
+        return button;
+    }
+
+    private static TableLayoutPanel Section(Label title, Button copy, TextBox box)
+    {
+        var section = Grid(2);
+        section.AutoSize = false;
+        section.ColumnStyles[0] = new ColumnStyle(SizeType.Percent, 100);
+        section.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        section.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        title.AutoSize = true;
+        title.Anchor = AnchorStyles.Left;
+        box.Multiline = true;
+        box.ScrollBars = ScrollBars.Vertical;
+        box.BorderStyle = BorderStyle.None;
+        box.BackColor = SystemColors.Window;
+        box.Dock = DockStyle.Fill;
+        var page = new Panel { Dock = DockStyle.Fill, BackColor = SystemColors.Window, Padding = new Padding(8, 6, 0, 6) };
+        page.Controls.Add(box);
+        var frame = new Panel { Dock = DockStyle.Fill, BackColor = SystemColors.ControlDark, Padding = new Padding(1) };
+        frame.Controls.Add(page);
+        section.Controls.Add(title, 0, 0);
+        section.Controls.Add(copy, 1, 0);
+        section.Controls.Add(frame, 0, 1);
+        section.SetColumnSpan(frame, 2);
+        return section;
+    }
+
+    // 文本框只认 CRLF，模型返回的通常是 LF。
+    private static string WindowsLines(string text)
+    {
+        return Regex.Replace(text, "\r\n|\r|\n", "\r\n");
+    }
+
+    private static string Describe(Exception error, string action)
+    {
+        if (error is InvalidOperationException) return error.Message;
+        if (error is TaskCanceledException) return action + "超时，请稍后重试。";
+        if (error is HttpRequestException) return "连接失败，请检查网络和接口地址。";
+        if (error is ArgumentException) return "接口返回了无法识别的内容，请检查接口地址。";
+        return action + "失败：" + error.Message;
+    }
+
+    private static InvalidOperationException HttpFailure(HttpStatusCode status)
+    {
+        int code = (int)status;
+        string reason = code == 401 || code == 403 ? "密钥无效或没有权限"
+            : code == 404 ? "找不到接口或模型，请检查地址和模型名"
+            : code == 429 ? "请求太频繁或额度已用完，请稍后重试"
+            : code >= 500 ? "服务暂时不可用，请稍后重试" : "请求被拒绝，请检查设置";
+        return new InvalidOperationException(reason + "（HTTP " + code + "）。");
+    }
+
+    private static string DetectLanguage(string text)
+    {
+        if (Regex.IsMatch(text, @"[\u3040-\u30ff]")) return "ja";
+        if (Regex.IsMatch(text, @"[\uac00-\ud7af]")) return "ko";
+        int han = Regex.Matches(text, @"[\u3400-\u9fff]").Count;
+        return han > 0 && han >= Regex.Matches(text, "[A-Za-z]+").Count ? "zh-CN" : "en";
+    }
+
+    private static void ResolveLanguages(Preferences preferences, string text, out Language source, out Language target)
+    {
+        source = GetLanguage(preferences.SourceLanguage);
+        target = GetLanguage(preferences.TargetLanguage);
+        string code = source.Code == "auto" ? DetectLanguage(text) : source.Code;
+        if (target.Code == "auto") target = GetLanguage(code.StartsWith("zh-", StringComparison.Ordinal) ? "en" : "zh-CN");
+        // 模型能自己判断原文语种，免费接口必须明确指定。
+        if (!preferences.Translation.UseModel) source = GetLanguage(code);
         if (source.Code == target.Code)
-            throw new InvalidOperationException("原文和目标语种相同，请在设置里换一个语种。");
-        string pair = source.Code + "|" + target.Code;
+            throw new InvalidOperationException("原文和目标语种都是" + target.Label + "，请在设置里换一个语种。");
+    }
+
+    private static async Task<string> TranslateWithMyMemory(HttpClient client, string text, Language source, Language target)
+    {
         string url = "https://api.mymemory.translated.net/get?q=" + Uri.EscapeDataString(text)
-            + "&langpair=" + Uri.EscapeDataString(pair);
-        var serializer = new JavaScriptSerializer();
-        var response = serializer.Deserialize<TranslationResponse>(await client.GetStringAsync(url));
-        if (response == null || response.responseStatus != 200 || response.responseData == null
-            || string.IsNullOrWhiteSpace(response.responseData.translatedText))
-            throw new InvalidOperationException("MyMemory 没有返回可用译文。");
-        return WebUtility.HtmlDecode(response.responseData.translatedText);
+            + "&langpair=" + Uri.EscapeDataString(source.Code + "|" + target.Code);
+        using (var answer = await client.GetAsync(url))
+        {
+            if (!answer.IsSuccessStatusCode) throw HttpFailure(answer.StatusCode);
+            var response = new JavaScriptSerializer().Deserialize<TranslationResponse>(await answer.Content.ReadAsStringAsync());
+            string translated = response == null || response.responseData == null ? null : response.responseData.translatedText;
+            if (response != null && response.responseStatus == 429
+                || translated != null && translated.StartsWith("MYMEMORY WARNING", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("MyMemory 今天的免费额度已用完，请明天再试或改用翻译模型。");
+            if (response == null || response.responseStatus != 200 || string.IsNullOrWhiteSpace(translated))
+                throw new InvalidOperationException("MyMemory 没有返回可用译文。");
+            return WebUtility.HtmlDecode(translated);
+        }
     }
 
     public sealed class TranslationResponse

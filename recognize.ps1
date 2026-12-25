@@ -23,19 +23,46 @@ function Read-Lines($bitmap, $language) {
     $engine = $ocrType::TryCreateFromLanguage($language)
     $result = Get-WinRtResult ($engine.RecognizeAsync($bitmap)) $resultType
     foreach ($line in $result.Lines) {
-        $box = ($line.Words | Select-Object -First 1).BoundingRect
-        [pscustomobject]@{ Text = $line.Text; Left = $box.X; CenterY = $box.Y + $box.Height / 2; Height = $box.Height }
+        $boxes = @($line.Words | ForEach-Object BoundingRect)
+        $x = $boxes | ForEach-Object { $_.X; $_.X + $_.Width } | Measure-Object -Minimum -Maximum
+        $y = $boxes | ForEach-Object { $_.Y; $_.Y + $_.Height } | Measure-Object -Minimum -Maximum
+        [pscustomobject]@{ Text = $line.Text; Left = $x.Minimum; Right = $x.Maximum
+            CenterY = ($y.Minimum + $y.Maximum) / 2; Height = $y.Maximum - $y.Minimum }
     }
+}
+
+function Test-Overlap($first, $second) {
+    [Math]::Abs($first.CenterY - $second.CenterY) -lt [Math]::Max($first.Height, $second.Height) / 2 -and
+    $first.Left -lt $second.Right -and $second.Left -lt $first.Right
+}
+
+# Adds the lines only one engine found, keeping the top-to-bottom order.
+function Add-MissingLines($lines, $extras) {
+    $merged = [System.Collections.ArrayList]@($lines)
+    foreach ($extra in $extras) {
+        if ($merged | Where-Object { Test-Overlap $_ $extra }) { continue }
+        $index = 0
+        while ($index -lt $merged.Count -and $merged[$index].CenterY -le $extra.CenterY) { $index++ }
+        $merged.Insert($index, $extra)
+    }
+    $merged
 }
 
 $png = [System.IO.MemoryStream]::new()
 $bitmap = $null
 try {
+    # Read the image first so the parent process never writes to a closed pipe.
+    [Console]::OpenStandardInput().CopyTo($png)
+    $bytes = $png.ToArray()
+    if ($bytes.Length -gt 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        # .NET puts a BOM in front of the image when the system code page is UTF-8.
+        $png.Dispose()
+        $png = [System.IO.MemoryStream]::new($bytes, 3, $bytes.Length - 3)
+    }
     $languages = $ocrType::AvailableRecognizerLanguages | Where-Object {
         $_.LanguageTag -eq $LanguageTag -or ($LanguageTag -eq 'auto' -and $_.LanguageTag -in 'en-US', 'zh-Hans-CN')
     }
-    if (-not $languages) { throw "Windows OCR language is missing: $LanguageTag" }
-    [Console]::OpenStandardInput().CopyTo($png)
+    if (-not $languages) { exit 2 }
     $png.Position = 0
     $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($png)
     $decoder = Get-WinRtResult ($decoderType::CreateAsync($stream)) $decoderType
@@ -57,10 +84,10 @@ try {
     foreach ($language in $languages) { $results[$language.LanguageTag] = @(Read-Lines $bitmap $language) }
     $lines = $results[$LanguageTag]
     if ($LanguageTag -eq 'auto') {
-        $english = $results['en-US']
-        $chinese = $results['zh-Hans-CN']
-        $lines = $english
-        if (-not $english -or ((($chinese.Text -join '') -replace '[ \t]', '') -match '[\u3400-\u9fff]{2}')) {
+        $english = @($results['en-US'] | Where-Object { $_ })
+        $chinese = @($results['zh-Hans-CN'] | Where-Object { $_ })
+        $hanLines = @($chinese | Where-Object { $_.Text -match '[\u3400-\u9fff]' })
+        if ((($chinese.Text -join '') -replace '[ \t]', '') -match '[\u3400-\u9fff]{2}') {
             $lines = foreach ($line in $chinese) {
                 $candidate = $english | Where-Object {
                     [Math]::Abs($_.CenterY - $line.CenterY) -lt $line.Height / 2 -and
@@ -68,10 +95,19 @@ try {
                 } | Select-Object -First 1
                 if ($candidate -and $line.Text -notmatch '[\u3400-\u9fff]') { $candidate } else { $line }
             }
+            $lines = Add-MissingLines $lines $english
+        } elseif (-not $english) {
+            $lines = $chinese
+        } elseif ((($hanLines.Text -join '') -replace '[^\u3400-\u9fff]', '').Length -ge 2) {
+            $lines = Add-MissingLines $english $hanLines
+        } else {
+            $lines = $english
         }
     }
     $text = ($lines | ForEach-Object Text) -join [Environment]::NewLine
-    [Console]::Write(($text -replace '(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])', ''))
+    $text = $text -replace '(?<=[\u3400-\u9fff])[ \t]+(?=[\u3400-\u9fff])', ''
+    $wide = '\u3001\u3002\u300a-\u3011\uff01\uff08\uff09\uff0c\uff1a\uff1b\uff1f'
+    [Console]::Write(($text -replace "[ \t]+(?=[$wide])|(?<=[$wide])[ \t]+", ''))
 } catch {
     [Console]::Write($_.Exception.Message)
     exit 1
